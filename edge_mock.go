@@ -37,21 +37,34 @@ type Tester interface {
 // EdgeMock provides a minimalistic edge server implementation to make testing of clients a bit easier.
 type EdgeMock struct {
 	t          Tester
-	device     *smux.Session
 	httpServer *httptest.Server
+
+	// device is set once, before deviceConnected is closed, so it is safe to read once deviceConnected is closed.
+	device          *smux.Session
+	deviceConnected chan struct{}
+}
+
+// isDeviceConnected returns true if the device is connected.
+func (edge *EdgeMock) isDeviceConnected() bool {
+	select {
+	case <-edge.deviceConnected:
+		return true
+	default:
+		return false
+	}
 }
 
 // ServeHTTP connects two clients together.
 func (edge *EdgeMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isDevice := r.Header.Get("Authorization") == ""
 
-	if !isDevice && edge.device == nil {
+	if !isDevice && !edge.isDeviceConnected() {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte("device not connected"))
 		return
 	}
 
-	if isDevice && edge.device != nil {
+	if isDevice && edge.isDeviceConnected() {
 		w.WriteHeader(http.StatusConflict)
 		_, _ = w.Write([]byte("device already connected"))
 		return
@@ -65,6 +78,7 @@ func (edge *EdgeMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if isDevice {
 		edge.device = smuxSession
+		close(edge.deviceConnected)
 	}
 
 	for {
@@ -124,6 +138,9 @@ func (edge *EdgeMock) DeviceClient() *DeviceClient {
 	edge.t.Cleanup(func() { _ = deviceClient.Close() })
 	deviceClient.Ready()
 
+	// The device client is ready when it receives the upgrade response, which is before the edge registers it.
+	<-edge.deviceConnected
+
 	return deviceClient
 }
 
@@ -141,7 +158,7 @@ func (edge *EdgeMock) Client() *Client {
 
 // NewEdgeMock creates a new test server and returns it together with a client and a device client connected to it.
 func NewEdgeMock(t Tester) (*Client, *DeviceClient, *EdgeMock) {
-	edgeMock := &EdgeMock{t: t}
+	edgeMock := &EdgeMock{t: t, deviceConnected: make(chan struct{})}
 	edgeMock.httpServer = httptest.NewTLSServer(edgeMock)
 	t.Cleanup(edgeMock.httpServer.Close)
 
